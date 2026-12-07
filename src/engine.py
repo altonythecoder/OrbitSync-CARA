@@ -145,8 +145,14 @@ def propagate_sats(
         return np.empty((0, steps, 3), dtype=np.float64), jd_arr + fr_arr
 
     sat_array = SatrecArray(sats)
-    _err, r, _v = sat_array.sgp4(jd_arr, fr_arr)
+    err, r, _v = sat_array.sgp4(jd_arr, fr_arr)
     r_arr = np.asarray(r, dtype=np.float64)
+    err_arr = np.asarray(err)
+
+    invalid = ~np.isfinite(r_arr).all(axis=2)
+    if err_arr.shape == r_arr.shape[:2]:
+        invalid = invalid | (err_arr != 0)
+    r_arr[invalid] = np.nan
     return r_arr, jd_arr + fr_arr
 
 
@@ -165,7 +171,10 @@ def compute_closest_approaches(
             np.full(n_sat, -1, dtype=np.int64),
         )
 
-    dists = np.linalg.norm(r_arr[cand_i] - r_arr[cand_j], axis=2)
+    diff_vec = r_arr[cand_i] - r_arr[cand_j]
+    valid_step = np.isfinite(diff_vec).all(axis=2)
+    dists = np.where(valid_step, np.linalg.norm(diff_vec, axis=2), np.inf)
+
     min_dists = np.min(dists, axis=1)
     min_steps = np.argmin(dists, axis=1)
 
@@ -174,15 +183,19 @@ def compute_closest_approaches(
     best_partner = np.full(n_sat, -1, dtype=np.int64)
 
     for idx in range(len(cand_i)):
+        d = float(min_dists[idx])
+        if not math.isfinite(d):
+            continue
         i = int(cand_i[idx])
         j = int(cand_j[idx])
-        d = float(min_dists[idx])
         st = int(min_steps[idx])
         if d < best_min_dist[i]:
             best_min_dist[i], best_tca_step[i], best_partner[i] = d, st, j
         if d < best_min_dist[j]:
             best_min_dist[j], best_tca_step[j], best_partner[j] = d, st, i
 
+    min_dists = np.where(np.isfinite(min_dists), min_dists, 999999.0)
+    min_steps = np.where(np.isfinite(np.min(dists, axis=1)), min_steps, -1)
     return min_dists, min_steps, best_min_dist, best_tca_step, best_partner
 
 
@@ -200,9 +213,9 @@ def build_conjunction_events(
     events: list[ConjunctionEvent] = []
     for idx in range(len(cand_i)):
         d = float(min_dists[idx])
-        if d > max_distance_km:
-            continue
         st = int(min_steps[idx])
+        if st < 0 or d > max_distance_km:
+            continue
         pc = estimate_collision_probability(d)
         risk = classify_risk_level(pc, d)
         tca_dt = epoch + timedelta(seconds=st * step_seconds)
@@ -284,16 +297,21 @@ def compute_station_windows(
 
     windows: list[LinkWindow] = []
     for sat_idx in range(n_sat):
-        rho = r_arr[sat_idx] - r_gs_eci
+        r_sat = r_arr[sat_idx]
+        valid_pos = np.isfinite(r_sat).all(axis=1)
+        if not np.any(valid_pos):
+            continue
+
+        rho = r_sat - r_gs_eci
         rho_norm = np.linalg.norm(rho, axis=1)
         safe_norm = np.where(rho_norm > 1e-9, rho_norm, 1e-9)
-        sin_el = np.clip(np.sum(rho * up_eci, axis=1) / safe_norm, -1.0, 1.0)
+        dot_up = np.sum(rho * up_eci, axis=1)
+        sin_el = np.clip(dot_up / safe_norm, -1.0, 1.0)
         el_deg = np.degrees(np.arcsin(sin_el))
 
-        # Dünya ufkunun arkasında kalan adımlar görünür olamaz (slant range < horizon distance)
-        r_sat_norm = np.linalg.norm(r_arr[sat_idx], axis=1)
+        r_sat_norm = np.linalg.norm(r_sat, axis=1)
         horizon_km = np.sqrt(np.maximum(0.0, r_sat_norm**2 - R_EARTH_KM**2))
-        vis = (el_deg >= station.min_elevation_deg) & (rho_norm <= horizon_km)
+        vis = valid_pos & (dot_up > 0.0) & (el_deg >= station.min_elevation_deg) & (rho_norm <= horizon_km)
         if not np.any(vis):
             continue
 
@@ -317,7 +335,7 @@ def compute_station_windows(
         for s_step, e_step in zip(starts, ends):
             s_i = int(s_step)
             e_i = int(e_step)
-            peak_el = float(np.max(el_deg[s_i : e_i + 1]))
+            peak_el = float(np.nanmax(el_deg[s_i : e_i + 1]))
             duration_min = e_i - s_i + 1
             pre_tca_bonus = 25.0 if (risk_bonus > 0.0 and tca_step >= 0 and e_i < tca_step) else 0.0
             score = peak_el + (duration_min * 0.5) + risk_bonus + pre_tca_bonus
