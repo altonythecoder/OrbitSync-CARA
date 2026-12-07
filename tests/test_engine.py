@@ -5,8 +5,10 @@ from datetime import datetime, timezone
 from src.catalog import load_demo_sats
 from src.engine import (
     GroundStation,
+    classify_risk_level,
     compute_closest_approaches,
     compute_prioritized_windows,
+    estimate_collision_probability,
     filter_apsis_pairs,
     propagate_sats,
 )
@@ -62,3 +64,12 @@ def test_multi_station_and_json_export(tmp_path) -> None:
     out_file = export_report_json(tmp_path / "report.json", {"count": len(sats)}, windows, top_n=10)
 
     assert out_file.exists()
+
+
+def test_collision_probability_and_risk_classification() -> None:
+    pc_close = estimate_collision_probability(0.5)
+    pc_far = estimate_collision_probability(200.0)
+
+    assert 0.0 <= pc_far < pc_close <= 1.0
+    assert classify_risk_level(1e-3, 1.0) == "CRITICAL"
+    assert classify_risk_level(0.0, 999.0) == "LOW"

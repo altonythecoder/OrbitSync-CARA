@@ -65,7 +65,7 @@ def main() -> None:
             f"Skor: {w.priority_score:6.2f} | [{w.station_name:12s}] | Uydu #{w.sat_idx:3d} | "
             f"AOS: +{w.aos_min:4d} dk -> LOS: +{w.los_min:4d} dk ({w.duration_min:3d} dk) | "
             f"Max El: {w.peak_elevation_deg:5.1f} deg | Min Yaklasma: {w.closest_approach_km:6.1f} km "
-            f"(TCA: +{w.tca_min:4d} dk){tag}"
+            f"(TCA: +{w.tca_min:4d} dk) | Risk: {w.risk_level:6s} (Pc={w.collision_probability:.2e}){tag}"
         )
 
 

@@ -29,10 +29,39 @@ class LinkWindow:
     closest_approach_km: float
     tca_min: int
     priority_score: float
+    collision_probability: float = 0.0
+    risk_level: str = "LOW"
 
     @property
     def is_pre_tca_critical(self) -> bool:
         return self.closest_approach_km < 500.0 and self.tca_min >= 0 and self.los_min < self.tca_min
+
+
+def estimate_collision_probability(
+    miss_distance_km: float,
+    combined_radius_km: float = 0.02,
+    sigma_km: float = 1.5,
+) -> float:
+    """
+    2D dairesel kesit (hard-body radius R) ve izotropik pozisyon belirsizligi (sigma)
+    varsayimiyla yaklasik carpisma olasiligi (Pc) hesaplar.
+    """
+    d = max(0.0, float(miss_distance_km))
+    r_hb = max(1e-6, float(combined_radius_km))
+    sig = max(1e-3, float(sigma_km))
+    var = sig**2
+    pc = (r_hb**2 / (2.0 * var)) * math.exp(-(d**2) / (2.0 * var))
+    return float(min(1.0, max(0.0, pc)))
+
+
+def classify_risk_level(pc: float, miss_distance_km: float) -> str:
+    if pc >= 1e-4 or miss_distance_km < 5.0:
+        return "CRITICAL"
+    if pc >= 1e-5 or miss_distance_km < 25.0:
+        return "HIGH"
+    if pc >= 1e-7 or miss_distance_km < 100.0:
+        return "MEDIUM"
+    return "LOW"
 
 
 def compute_apogee_perigee_km(satrec: Satrec) -> tuple[float, float]:
@@ -168,6 +197,8 @@ def compute_station_windows(
 
         closest_km = float(best_min_dist[sat_idx])
         tca_step = int(best_tca_step[sat_idx])
+        pc = estimate_collision_probability(closest_km)
+        risk = classify_risk_level(pc, closest_km)
         risk_bonus = max(0.0, (500.0 - closest_km) / 5.0)
 
         for s_step, e_step in zip(starts, ends):
@@ -189,6 +220,8 @@ def compute_station_windows(
                     closest_approach_km=closest_km,
                     tca_min=tca_step,
                     priority_score=score,
+                    collision_probability=pc,
+                    risk_level=risk,
                 )
             )
 
