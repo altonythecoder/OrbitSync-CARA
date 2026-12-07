@@ -7,6 +7,14 @@ from src.catalog import load_demo_sats
 
 client = TestClient(app)
 
+SAMPLE_TLE = """ISS (ZARYA)
+1 25544U 98067A   26341.50000000  .00016717  00000-0  10270-3 0  9993
+2 25544  51.6400 120.1234 0007417  85.1234 275.0123 15.50123456123456
+NOAA 19
+1 33591U 09005A   26341.50000000  .00000123  00000-0  91234-4 0  9991
+2 33591  99.1200  45.6789 0014567 110.2345 250.1111 14.12345678987654
+"""
+
 
 def test_index_health_and_stations() -> None:
     r_index = client.get("/")
@@ -36,3 +44,24 @@ def test_windows_endpoint_filters_and_404() -> None:
 
     bad = client.get("/windows?station_name=NonExistentGS")
     assert bad.status_code == 404
+
+
+def test_post_analyze_tle_with_extra_station() -> None:
+    res = client.post(
+        "/analyze-tle",
+        json={
+            "tle_text": SAMPLE_TLE,
+            "steps": 180,
+            "top_n": 15,
+            "extra_station": {
+                "name": "Istanbul GS",
+                "lat_deg": 41.01,
+                "lon_deg": 28.97,
+                "min_elevation_deg": 10.0,
+            },
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["summary"]["sat_count"] == 2
+    assert "Istanbul GS" in body["summary"]["stations"]
