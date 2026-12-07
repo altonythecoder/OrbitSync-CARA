@@ -2,7 +2,7 @@
 
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import numpy as np
 from sgp4.api import Satrec, SatrecArray, jday
 
@@ -16,6 +16,14 @@ class GroundStation:
     lat_deg: float
     lon_deg: float
     min_elevation_deg: float = 10.0
+
+    def __post_init__(self) -> None:
+        if not (-90.0 <= self.lat_deg <= 90.0):
+            raise ValueError("lat_deg must be between -90 and 90")
+        if not (-180.0 <= self.lon_deg <= 180.0):
+            raise ValueError("lon_deg must be between -180 and 180")
+        if not (0.0 <= self.min_elevation_deg < 90.0):
+            raise ValueError("min_elevation_deg must be in [0, 90)")
 
 
 @dataclass
@@ -66,6 +74,8 @@ def classify_risk_level(pc: float, miss_distance_km: float) -> str:
 
 def compute_apogee_perigee_km(satrec: Satrec) -> tuple[float, float]:
     n_rad_s = satrec.no_kozai / 60.0
+    if n_rad_s <= 0.0:
+        raise ValueError("Invalid mean motion in Satrec")
     a_km = (MU_EARTH_KM3_S2 / (n_rad_s**2)) ** (1.0 / 3.0)
     rp_km = a_km * (1.0 - satrec.ecco)
     ra_km = a_km * (1.0 + satrec.ecco)
@@ -76,6 +86,8 @@ def filter_apsis_pairs(
     sats: list[Satrec],
     margin_km: float = 25.0,
 ) -> tuple[np.ndarray, np.ndarray]:
+    if margin_km < 0.0:
+        raise ValueError("margin_km must be non-negative")
     n_sat = len(sats)
     if n_sat < 2:
         return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32)
@@ -96,6 +108,22 @@ def propagate_sats(
     steps: int = 1440,
     step_seconds: float = 60.0,
 ) -> tuple[np.ndarray, np.ndarray]:
+    if steps < 1:
+        raise ValueError("steps must be at least 1")
+    if step_seconds <= 0.0:
+        raise ValueError("step_seconds must be positive")
+    if not sats:
+        jd0, fr0 = jday(
+            start_dt.year,
+            start_dt.month,
+            start_dt.day,
+            start_dt.hour,
+            start_dt.minute,
+            start_dt.second + start_dt.microsecond / 1e6,
+        )
+        fr_arr = fr0 + (np.arange(steps, dtype=np.float64) * step_seconds) / 86400.0
+        return np.empty((0, steps, 3), dtype=np.float64), np.full(steps, jd0, dtype=np.float64) + fr_arr
+
     jd0, fr0 = jday(
         start_dt.year,
         start_dt.month,
@@ -119,7 +147,7 @@ def compute_closest_approaches(
     cand_j: np.ndarray,
     n_sat: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    if len(cand_i) == 0:
+    if len(cand_i) == 0 or n_sat == 0:
         return (
             np.empty(0, dtype=np.float64),
             np.empty(0, dtype=np.int64),
@@ -155,6 +183,9 @@ def compute_station_windows(
     best_tca_step: np.ndarray,
 ) -> list[LinkWindow]:
     n_sat, steps, _ = r_arr.shape
+    if n_sat == 0 or steps == 0:
+        return []
+
     lat_rad = math.radians(station.lat_deg)
     lon_rad = math.radians(station.lon_deg)
 
@@ -241,3 +272,52 @@ def compute_prioritized_windows(
         all_windows.extend(compute_station_windows(r_arr, jd_mid, st, best_min_dist, best_tca_step))
     all_windows.sort(key=lambda w: w.priority_score, reverse=True)
     return all_windows
+
+
+def run_conjunction_link_analysis(
+    sats: list[Satrec],
+    stations: list[GroundStation],
+    start_dt: datetime | None = None,
+    steps: int = 1440,
+    step_seconds: float = 60.0,
+    margin_km: float = 25.0,
+) -> tuple[dict[str, object], list[LinkWindow]]:
+    import time
+
+    epoch = start_dt or datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+    n_sat = len(sats)
+    total_pairs = n_sat * (n_sat - 1) // 2
+
+    t0 = time.perf_counter()
+    cand_i, cand_j = filter_apsis_pairs(sats, margin_km=margin_km)
+    dt_filter = (time.perf_counter() - t0) * 1000.0
+
+    t1 = time.perf_counter()
+    r_arr, jd_mid = propagate_sats(sats, start_dt=epoch, steps=steps, step_seconds=step_seconds)
+    dt_prop = (time.perf_counter() - t1) * 1000.0
+
+    t2 = time.perf_counter()
+    _min_d, _min_s, best_min_dist, best_tca_step = compute_closest_approaches(
+        r_arr, cand_i, cand_j, n_sat
+    )
+    dt_close = (time.perf_counter() - t2) * 1000.0
+
+    windows = compute_prioritized_windows(r_arr, jd_mid, stations, best_min_dist, best_tca_step)
+
+    risk_counts: dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    for w in windows:
+        risk_counts[w.risk_level] = risk_counts.get(w.risk_level, 0) + 1
+
+    summary: dict[str, object] = {
+        "sat_count": n_sat,
+        "total_pairs": total_pairs,
+        "apsis_candidate_pairs": int(len(cand_i)),
+        "filter_ms": round(dt_filter, 2),
+        "propagate_ms": round(dt_prop, 2),
+        "closest_ms": round(dt_close, 2),
+        "stations": [s.name for s in stations],
+        "total_windows": len(windows),
+        "pre_tca_critical_windows": sum(1 for w in windows if w.is_pre_tca_critical),
+        "risk_breakdown": risk_counts,
+    }
+    return summary, windows
