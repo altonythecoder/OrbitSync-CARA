@@ -9,6 +9,7 @@ from sgp4.api import Satrec, SatrecArray, jday
 
 MU_EARTH_KM3_S2 = 398600.4418
 R_EARTH_KM = 6378.137
+MAX_SINGLE_PASS_MIN = 59
 
 
 @dataclass
@@ -298,20 +299,25 @@ def compute_station_windows(
     windows: list[LinkWindow] = []
     for sat_idx in range(n_sat):
         r_sat = r_arr[sat_idx]
-        valid_pos = np.isfinite(r_sat).all(axis=1)
+        r_sat_norm = np.linalg.norm(r_sat, axis=1)
+        valid_pos = np.isfinite(r_sat).all(axis=1) & np.isfinite(r_sat_norm) & (r_sat_norm > R_EARTH_KM)
         if not np.any(valid_pos):
             continue
 
         rho = r_sat - r_gs_eci
         rho_norm = np.linalg.norm(rho, axis=1)
-        safe_norm = np.where(rho_norm > 1e-9, rho_norm, 1e-9)
+        safe_norm = np.where(rho_norm > 1e-6, rho_norm, 1e-6)
         dot_up = np.sum(rho * up_eci, axis=1)
         sin_el = np.clip(dot_up / safe_norm, -1.0, 1.0)
         el_deg = np.degrees(np.arcsin(sin_el))
 
-        r_sat_norm = np.linalg.norm(r_sat, axis=1)
         horizon_km = np.sqrt(np.maximum(0.0, r_sat_norm**2 - R_EARTH_KM**2))
-        vis = valid_pos & (dot_up > 0.0) & (el_deg >= station.min_elevation_deg) & (rho_norm <= horizon_km)
+        vis = (
+            valid_pos
+            & (dot_up > 0.0)
+            & (el_deg >= station.min_elevation_deg)
+            & (rho_norm <= horizon_km)
+        )
         if not np.any(vis):
             continue
 
@@ -335,8 +341,11 @@ def compute_station_windows(
         for s_step, e_step in zip(starts, ends):
             s_i = int(s_step)
             e_i = int(e_step)
-            peak_el = float(np.nanmax(el_deg[s_i : e_i + 1]))
             duration_min = e_i - s_i + 1
+            if duration_min < 1 or duration_min > MAX_SINGLE_PASS_MIN:
+                continue
+
+            peak_el = float(np.nanmax(el_deg[s_i : e_i + 1]))
             pre_tca_bonus = 25.0 if (risk_bonus > 0.0 and tca_step >= 0 and e_i < tca_step) else 0.0
             score = peak_el + (duration_min * 0.5) + risk_bonus + pre_tca_bonus
 
