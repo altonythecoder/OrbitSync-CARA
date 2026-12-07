@@ -38,9 +38,12 @@ def test_windows_endpoint_filters_and_404() -> None:
     assert res.status_code == 200
     body = res.json()
     assert body["summary"]["sat_count"] == expected_count
+    assert "conjunctions" in body
     assert all(w["station_name"] == "Canakkale GS" for w in body["windows"])
     if body["windows"]:
         assert "closest_sat_idx" in body["windows"][0]
+        assert "aos_utc" in body["windows"][0]
+        assert "has_station_conflict" in body["windows"][0]
 
     bad = client.get("/windows?station_name=NonExistentGS")
     assert bad.status_code == 404
@@ -65,3 +68,4 @@ def test_post_analyze_tle_with_extra_station() -> None:
     body = res.json()
     assert body["summary"]["sat_count"] == 2
     assert "Istanbul GS" in body["summary"]["stations"]
+    assert "conjunctions" in body

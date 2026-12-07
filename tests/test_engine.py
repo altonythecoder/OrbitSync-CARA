@@ -11,6 +11,7 @@ from src.engine import (
     estimate_collision_probability,
     filter_apsis_pairs,
     propagate_sats,
+    run_conjunction_link_analysis,
 )
 from src.exporter import export_report_json
 
@@ -43,7 +44,7 @@ def test_propagation_and_windows_pipeline() -> None:
 
     station = GroundStation(name="Test GS", lat_deg=40.15, lon_deg=26.40, min_elevation_deg=10.0)
     windows = compute_prioritized_windows(
-        r_arr, jd_mid, station, best_min_dist, best_tca_step, best_partner
+        r_arr, jd_mid, station, best_min_dist, best_tca_step, best_partner, start_dt=start_dt
     )
 
     scores = [w.priority_score for w in windows]
@@ -53,22 +54,20 @@ def test_propagation_and_windows_pipeline() -> None:
 def test_multi_station_and_json_export(tmp_path) -> None:
     sats = load_demo_sats(synthetic_count=15)
     start_dt = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
-    r_arr, jd_mid = propagate_sats(sats, start_dt=start_dt, steps=180, step_seconds=60.0)
-    cand_i, cand_j = filter_apsis_pairs(sats, margin_km=25.0)
-    _min_d, _min_s, best_min_dist, best_tca_step, best_partner = compute_closest_approaches(
-        r_arr, cand_i, cand_j, len(sats)
-    )
-
     stations = [
         GroundStation(name="GS-1", lat_deg=40.15, lon_deg=26.40, min_elevation_deg=10.0),
         GroundStation(name="GS-2", lat_deg=39.93, lon_deg=32.85, min_elevation_deg=10.0),
     ]
-    windows = compute_prioritized_windows(
-        r_arr, jd_mid, stations, best_min_dist, best_tca_step, best_partner
+    summary, windows, conjunctions = run_conjunction_link_analysis(
+        sats=sats,
+        stations=stations,
+        start_dt=start_dt,
+        steps=180,
     )
-    out_file = export_report_json(tmp_path / "report.json", {"count": len(sats)}, windows, top_n=10)
+    out_file = export_report_json(tmp_path / "report.json", summary, windows, top_n=10)
 
     assert out_file.exists()
+    assert isinstance(conjunctions, list)
 
 
 def test_collision_probability_and_risk_classification() -> None:

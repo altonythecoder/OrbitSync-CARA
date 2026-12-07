@@ -3,7 +3,7 @@
 import math
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import numpy as np
 from sgp4.api import Satrec, SatrecArray, jday
 
@@ -28,6 +28,17 @@ class GroundStation:
 
 
 @dataclass
+class ConjunctionEvent:
+    sat_i: int
+    sat_j: int
+    tca_min: int
+    tca_utc: str
+    miss_distance_km: float
+    collision_probability: float
+    risk_level: str
+
+
+@dataclass
 class LinkWindow:
     sat_idx: int
     station_name: str
@@ -41,6 +52,10 @@ class LinkWindow:
     collision_probability: float = 0.0
     risk_level: str = "LOW"
     closest_sat_idx: int = -1
+    aos_utc: str = ""
+    los_utc: str = ""
+    tca_utc: str = ""
+    has_station_conflict: bool = False
 
     @property
     def is_pre_tca_critical(self) -> bool:
@@ -171,6 +186,57 @@ def compute_closest_approaches(
     return min_dists, min_steps, best_min_dist, best_tca_step, best_partner
 
 
+def build_conjunction_events(
+    cand_i: np.ndarray,
+    cand_j: np.ndarray,
+    min_dists: np.ndarray,
+    min_steps: np.ndarray,
+    start_dt: datetime,
+    step_seconds: float = 60.0,
+    max_distance_km: float = 500.0,
+    limit: int = 100,
+) -> list[ConjunctionEvent]:
+    epoch = start_dt if start_dt.tzinfo else start_dt.replace(tzinfo=timezone.utc)
+    events: list[ConjunctionEvent] = []
+    for idx in range(len(cand_i)):
+        d = float(min_dists[idx])
+        if d > max_distance_km:
+            continue
+        st = int(min_steps[idx])
+        pc = estimate_collision_probability(d)
+        risk = classify_risk_level(pc, d)
+        tca_dt = epoch + timedelta(seconds=st * step_seconds)
+        events.append(
+            ConjunctionEvent(
+                sat_i=int(cand_i[idx]),
+                sat_j=int(cand_j[idx]),
+                tca_min=st,
+                tca_utc=tca_dt.strftime("%Y-%m-%d %H:%M UTC"),
+                miss_distance_km=d,
+                collision_probability=pc,
+                risk_level=risk,
+            )
+        )
+    events.sort(key=lambda e: (-e.collision_probability, e.miss_distance_km))
+    return events[:limit]
+
+
+def _annotate_station_conflicts(windows: list[LinkWindow]) -> None:
+    by_station: dict[str, list[LinkWindow]] = {}
+    for w in windows:
+        by_station.setdefault(w.station_name, []).append(w)
+
+    for st_windows in by_station.values():
+        n = len(st_windows)
+        for i in range(n):
+            a = st_windows[i]
+            for j in range(i + 1, n):
+                b = st_windows[j]
+                if max(a.aos_min, b.aos_min) <= min(a.los_min, b.los_min):
+                    a.has_station_conflict = True
+                    b.has_station_conflict = True
+
+
 def compute_station_windows(
     r_arr: np.ndarray,
     jd_mid: np.ndarray,
@@ -178,10 +244,18 @@ def compute_station_windows(
     best_min_dist: np.ndarray,
     best_tca_step: np.ndarray,
     best_partner: np.ndarray | None = None,
+    start_dt: datetime | None = None,
+    step_seconds: float = 60.0,
 ) -> list[LinkWindow]:
     n_sat, steps, _ = r_arr.shape
     if n_sat == 0 or steps == 0:
         return []
+
+    epoch = (
+        start_dt.astimezone(timezone.utc)
+        if (start_dt is not None and start_dt.tzinfo is not None)
+        else (start_dt or datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc))
+    )
 
     lat_rad = math.radians(station.lat_deg)
     lon_rad = math.radians(station.lon_deg)
@@ -229,6 +303,11 @@ def compute_station_windows(
         pc = estimate_collision_probability(closest_km)
         risk = classify_risk_level(pc, closest_km)
         risk_bonus = max(0.0, (500.0 - closest_km) / 5.0)
+        tca_str = (
+            (epoch + timedelta(seconds=tca_step * step_seconds)).strftime("%Y-%m-%d %H:%M UTC")
+            if tca_step >= 0
+            else "N/A"
+        )
 
         for s_step, e_step in zip(starts, ends):
             s_i = int(s_step)
@@ -237,6 +316,9 @@ def compute_station_windows(
             duration_min = e_i - s_i + 1
             pre_tca_bonus = 25.0 if (risk_bonus > 0.0 and tca_step >= 0 and e_i < tca_step) else 0.0
             score = peak_el + (duration_min * 0.5) + risk_bonus + pre_tca_bonus
+
+            aos_str = (epoch + timedelta(seconds=s_i * step_seconds)).strftime("%Y-%m-%d %H:%M UTC")
+            los_str = (epoch + timedelta(seconds=e_i * step_seconds)).strftime("%Y-%m-%d %H:%M UTC")
 
             windows.append(
                 LinkWindow(
@@ -252,6 +334,9 @@ def compute_station_windows(
                     collision_probability=pc,
                     risk_level=risk,
                     closest_sat_idx=partner_idx,
+                    aos_utc=aos_str,
+                    los_utc=los_str,
+                    tca_utc=tca_str,
                 )
             )
 
@@ -265,13 +350,25 @@ def compute_prioritized_windows(
     best_min_dist: np.ndarray,
     best_tca_step: np.ndarray,
     best_partner: np.ndarray | None = None,
+    start_dt: datetime | None = None,
+    step_seconds: float = 60.0,
 ) -> list[LinkWindow]:
     station_list = [stations] if isinstance(stations, GroundStation) else list(stations)
     all_windows: list[LinkWindow] = []
     for st in station_list:
         all_windows.extend(
-            compute_station_windows(r_arr, jd_mid, st, best_min_dist, best_tca_step, best_partner)
+            compute_station_windows(
+                r_arr,
+                jd_mid,
+                st,
+                best_min_dist,
+                best_tca_step,
+                best_partner,
+                start_dt=start_dt,
+                step_seconds=step_seconds,
+            )
         )
+    _annotate_station_conflicts(all_windows)
     all_windows.sort(key=lambda w: w.priority_score, reverse=True)
     return all_windows
 
@@ -283,8 +380,12 @@ def run_conjunction_link_analysis(
     steps: int = 1440,
     step_seconds: float = 60.0,
     margin_km: float = 25.0,
-) -> tuple[dict[str, object], list[LinkWindow]]:
-    epoch = start_dt or datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+) -> tuple[dict[str, object], list[LinkWindow], list[ConjunctionEvent]]:
+    epoch = (
+        start_dt.astimezone(timezone.utc)
+        if (start_dt is not None and start_dt.tzinfo is not None)
+        else (start_dt or datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc))
+    )
     n_sat = len(sats)
     total_pairs = n_sat * (n_sat - 1) // 2
 
@@ -297,13 +398,29 @@ def run_conjunction_link_analysis(
     dt_prop = (time.perf_counter() - t1) * 1000.0
 
     t2 = time.perf_counter()
-    _min_d, _min_s, best_min_dist, best_tca_step, best_partner = compute_closest_approaches(
+    min_dists, min_steps, best_min_dist, best_tca_step, best_partner = compute_closest_approaches(
         r_arr, cand_i, cand_j, n_sat
     )
     dt_close = (time.perf_counter() - t2) * 1000.0
 
+    conjunctions = build_conjunction_events(
+        cand_i=cand_i,
+        cand_j=cand_j,
+        min_dists=min_dists,
+        min_steps=min_steps,
+        start_dt=epoch,
+        step_seconds=step_seconds,
+    )
+
     windows = compute_prioritized_windows(
-        r_arr, jd_mid, stations, best_min_dist, best_tca_step, best_partner
+        r_arr,
+        jd_mid,
+        stations,
+        best_min_dist,
+        best_tca_step,
+        best_partner,
+        start_dt=epoch,
+        step_seconds=step_seconds,
     )
 
     risk_counts: dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
@@ -311,15 +428,18 @@ def run_conjunction_link_analysis(
         risk_counts[w.risk_level] = risk_counts.get(w.risk_level, 0) + 1
 
     summary: dict[str, object] = {
+        "epoch_utc": epoch.strftime("%Y-%m-%d %H:%M UTC"),
         "sat_count": n_sat,
         "total_pairs": total_pairs,
         "apsis_candidate_pairs": int(len(cand_i)),
+        "conjunction_events_500km": len(conjunctions),
         "filter_ms": round(dt_filter, 2),
         "propagate_ms": round(dt_prop, 2),
         "closest_ms": round(dt_close, 2),
         "stations": [s.name for s in stations],
         "total_windows": len(windows),
         "pre_tca_critical_windows": sum(1 for w in windows if w.is_pre_tca_critical),
+        "conflicting_windows": sum(1 for w in windows if w.has_station_conflict),
         "risk_breakdown": risk_counts,
     }
-    return summary, windows
+    return summary, windows, conjunctions

@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 from dataclasses import asdict
+from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query
@@ -14,7 +15,7 @@ RiskFilter = Literal["ALL", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
 
 app = FastAPI(
     title="OrbitSync-CARA API",
-    version="0.5.0",
+    version="1.0.0",
     description="Orbital propagation, apsis conjunction screening, CARA risk scoring, TLE analysis, and multi-station pass prioritization.",
 )
 
@@ -46,6 +47,9 @@ class WindowItem(BaseModel):
     station_name: str
     aos_min: int
     los_min: int
+    aos_utc: str
+    los_utc: str
+    tca_utc: str
     duration_min: int
     peak_elevation_deg: float
     closest_approach_km: float
@@ -54,12 +58,24 @@ class WindowItem(BaseModel):
     collision_probability: float
     risk_level: str
     is_pre_tca_critical: bool
+    has_station_conflict: bool
+
+
+class ConjunctionItem(BaseModel):
+    sat_i: int
+    sat_j: int
+    tca_min: int
+    tca_utc: str
+    miss_distance_km: float
+    collision_probability: float
+    risk_level: str
 
 
 class WindowsResponse(BaseModel):
     summary: dict[str, object]
     filtered_windows: int
     windows: list[WindowItem]
+    conjunctions: list[ConjunctionItem]
 
 
 HTML_UI = """<!DOCTYPE html>
@@ -67,7 +83,7 @@ HTML_UI = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OrbitSync-CARA | Pass & Risk Console</title>
+  <title>OrbitSync-CARA | Mission & Conjunction Console</title>
   <style>
     :root {
       --bg: #0b1020;
@@ -87,9 +103,11 @@ HTML_UI = """<!DOCTYPE html>
       color: var(--text);
       padding: 24px;
     }
-    .container { max-width: 1280px; margin: 0 auto; }
-    h1 { margin: 0 0 6px; font-size: 1.5rem; }
-    .sub { color: var(--muted); margin: 0 0 20px; font-size: 0.92rem; }
+    .container { max-width: 1320px; margin: 0 auto; }
+    .top-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 18px; }
+    h1 { margin: 0 0 4px; font-size: 1.55rem; }
+    .sub { color: var(--muted); margin: 0; font-size: 0.9rem; }
+    .perf { font-size: 0.8rem; color: var(--muted); background: var(--panel); border: 1px solid var(--border); padding: 6px 12px; border-radius: 999px; }
     .controls {
       display: flex; flex-wrap: wrap; gap: 12px; align-items: end;
       background: var(--panel); border: 1px solid var(--border);
@@ -97,10 +115,10 @@ HTML_UI = """<!DOCTYPE html>
     }
     .subpanel {
       background: var(--panel); border: 1px solid var(--border);
-      padding: 14px 16px; border-radius: 10px; margin-bottom: 18px;
+      padding: 14px 16px; border-radius: 10px; margin-bottom: 16px;
     }
     .subpanel-grid {
-      display: grid; grid-template-columns: 1.5fr 1fr; gap: 14px; margin-top: 10px;
+      display: grid; grid-template-columns: 1.5fr 1fr; gap: 14px; margin-top: 8px;
     }
     @media (max-width: 860px) { .subpanel-grid { grid-template-columns: 1fr; } }
     textarea {
@@ -126,38 +144,52 @@ HTML_UI = """<!DOCTYPE html>
     button:hover { filter: brightness(1.08); }
     .status-msg { font-size: 0.84rem; color: var(--err); margin-top: 8px; min-height: 18px; }
     .cards {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-      gap: 12px; margin-bottom: 18px;
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px; margin-bottom: 14px;
     }
     .card {
       background: var(--panel); border: 1px solid var(--border);
       border-radius: 10px; padding: 14px;
     }
     .card .k { font-size: 0.78rem; color: var(--muted); }
-    .card .v { font-size: 1.35rem; font-weight: 700; margin-top: 4px; }
+    .card .v { font-size: 1.32rem; font-weight: 700; margin-top: 4px; }
+    .risk-strip {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; font-size: 0.83rem;
+    }
+    .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+    .tab-btn { padding: 8px 14px; border-radius: 8px; cursor: pointer; background: var(--panel); border: 1px solid var(--border); color: var(--muted); font-weight: 600; }
+    .tab-btn.active { background: var(--secondary); color: var(--text); border-color: var(--accent); }
     .table-wrap {
       background: var(--panel); border: 1px solid var(--border);
       border-radius: 10px; overflow-x: auto; padding-bottom: 4px;
     }
-    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; min-width: 980px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.87rem; min-width: 1040px; }
     th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
-    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.79rem; }
     .badge {
-      padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 700;
+      padding: 2px 8px; border-radius: 999px; font-size: 0.74rem; font-weight: 700;
       display: inline-block;
     }
     .CRITICAL { background: rgba(239,68,68,0.18); color: #fca5a5; }
     .HIGH { background: rgba(249,115,22,0.18); color: #fdba74; }
     .MEDIUM { background: rgba(234,179,8,0.18); color: #fde047; }
     .LOW { background: rgba(34,197,94,0.18); color: #86efac; }
-    .tag { color: #fca5a5; font-weight: 600; margin-left: 6px; font-size: 0.76rem; }
+    .tag { color: #fca5a5; font-weight: 600; margin-left: 6px; font-size: 0.74rem; }
+    .conflict-tag { color: #fde047; font-weight: 600; margin-left: 6px; font-size: 0.74rem; }
     .muted-num { color: var(--muted); font-size: 0.8rem; margin-left: 4px; }
   </style>
 </head>
 <body>
   <div class="container">
-    <h1>OrbitSync-CARA</h1>
-    <p class="sub">SGP4 yörünge yayılımı, apsis yakınlaşma taraması, CARA risk skoru ve çoklu istasyon geçiş penceresi konsolu</p>
+    <div class="top-bar">
+      <div>
+        <h1>OrbitSync-CARA</h1>
+        <p class="sub">SGP4 yörünge yayılımı, apsis yakınlaşma taraması, CARA risk skoru ve çoklu istasyon geçiş penceresi konsolu</p>
+      </div>
+      <div class="perf" id="perfBadge">Epoch: - | SGP4: - ms</div>
+    </div>
 
     <div class="controls">
       <div class="field">
@@ -187,18 +219,19 @@ HTML_UI = """<!DOCTYPE html>
       </div>
       <div class="field" id="countField">
         <label for="count">Sentetik Uydu</label>
-        <input id="count" type="number" value="150" min="2" max="1000" style="width: 100px;" />
+        <input id="count" type="number" value="150" min="2" max="1000" style="width: 95px;" />
       </div>
       <div class="field">
         <label for="steps">Adım (dk)</label>
-        <input id="steps" type="number" value="720" min="10" max="2880" style="width: 100px;" />
+        <input id="steps" type="number" value="720" min="10" max="2880" style="width: 95px;" />
       </div>
       <div class="field">
         <label for="topn">Gösterim</label>
-        <input id="topn" type="number" value="25" min="1" max="200" style="width: 90px;" />
+        <input id="topn" type="number" value="25" min="1" max="200" style="width: 85px;" />
       </div>
       <button class="primary" onclick="runAnalysis()">Analizi Çalıştır</button>
       <button class="secondary" onclick="downloadJson()">JSON İndir</button>
+      <button class="secondary" onclick="downloadCsv()">CSV İndir</button>
     </div>
 
     <div class="subpanel" id="tlePanel" style="display: none;">
@@ -223,15 +256,21 @@ HTML_UI = """<!DOCTYPE html>
     </div>
 
     <div class="cards" id="cards"></div>
+    <div class="risk-strip" id="riskStrip"></div>
 
-    <div class="table-wrap">
+    <div class="tabs">
+      <button class="tab-btn active" id="tabWindows" onclick="switchTab('windows')">İletişim Pencereleri</button>
+      <button class="tab-btn" id="tabConj" onclick="switchTab('conjunctions')">Yakınlaşma Olayları (Conjunctions)</button>
+    </div>
+
+    <div class="table-wrap" id="windowsView">
       <table>
         <thead>
           <tr>
             <th>Skor</th>
             <th>İstasyon</th>
             <th>Uydu</th>
-            <th>AOS → LOS</th>
+            <th>AOS → LOS (UTC)</th>
             <th>Süre</th>
             <th>Max El</th>
             <th>Min Yaklaşma (Hedef)</th>
@@ -243,10 +282,35 @@ HTML_UI = """<!DOCTYPE html>
         <tbody id="rows"></tbody>
       </table>
     </div>
+
+    <div class="table-wrap" id="conjView" style="display: none;">
+      <table>
+        <thead>
+          <tr>
+            <th>Uydu Çifti</th>
+            <th>TCA (+dk)</th>
+            <th>TCA (UTC)</th>
+            <th>Minimum Mesafe</th>
+            <th>Risk</th>
+            <th>Pc</th>
+          </tr>
+        </thead>
+        <tbody id="conjRows"></tbody>
+      </table>
+    </div>
   </div>
 
   <script>
     let lastPayload = null;
+    let activeTab = "windows";
+
+    function switchTab(tab) {
+      activeTab = tab;
+      document.getElementById("tabWindows").classList.toggle("active", tab === "windows");
+      document.getElementById("tabConj").classList.toggle("active", tab === "conjunctions");
+      document.getElementById("windowsView").style.display = tab === "windows" ? "block" : "none";
+      document.getElementById("conjView").style.display = tab === "conjunctions" ? "block" : "none";
+    }
 
     function toggleTlePanel() {
       const isTle = document.getElementById("source").value === "tle";
@@ -324,11 +388,24 @@ HTML_UI = """<!DOCTYPE html>
 
     function renderPayload(data) {
       const s = data.summary || {};
+      const rb = s.risk_breakdown || {};
+      document.getElementById("perfBadge").textContent =
+        `Epoch: ${s.epoch_utc ?? "-"} | Apsis: ${s.filter_ms ?? "-"} ms | SGP4: ${s.propagate_ms ?? "-"} ms | Mesafe: ${s.closest_ms ?? "-"} ms`;
+
       document.getElementById("cards").innerHTML = `
         <div class="card"><div class="k">Toplam Uydu</div><div class="v">${s.sat_count ?? "-"}</div></div>
         <div class="card"><div class="k">Apsis Aday Çifti</div><div class="v">${s.apsis_candidate_pairs ?? "-"}</div></div>
         <div class="card"><div class="k">Filtrelenen Pencere</div><div class="v">${data.filtered_windows ?? 0}</div></div>
         <div class="card"><div class="k">TCA Öncesi Kritik</div><div class="v">${s.pre_tca_critical_windows ?? 0}</div></div>
+        <div class="card"><div class="k">İstasyon Çakışması</div><div class="v">${s.conflicting_windows ?? 0}</div></div>
+      `;
+
+      document.getElementById("riskStrip").innerHTML = `
+        <span style="color: var(--muted); font-weight: 600;">Risk Dağılımı:</span>
+        <span class="badge CRITICAL">CRITICAL: ${rb.CRITICAL ?? 0}</span>
+        <span class="badge HIGH">HIGH: ${rb.HIGH ?? 0}</span>
+        <span class="badge MEDIUM">MEDIUM: ${rb.MEDIUM ?? 0}</span>
+        <span class="badge LOW">LOW: ${rb.LOW ?? 0}</span>
       `;
 
       const tbody = document.getElementById("rows");
@@ -339,16 +416,28 @@ HTML_UI = """<!DOCTYPE html>
             <td><strong>${w.priority_score.toFixed(2)}</strong></td>
             <td>${w.station_name}</td>
             <td>#${w.sat_idx}</td>
-            <td>+${w.aos_min}m → +${w.los_min}m</td>
+            <td>+${w.aos_min}m → +${w.los_min}m <span class="muted-num">(${w.aos_utc})</span></td>
             <td>${w.duration_min} dk</td>
             <td>${w.peak_elevation_deg.toFixed(1)}°</td>
-            <td>${w.closest_approach_km.toFixed(1)} km${partnerText}${w.is_pre_tca_critical ? '<span class="tag">PRE-TCA</span>' : ''}</td>
+            <td>${w.closest_approach_km.toFixed(1)} km${partnerText}${w.is_pre_tca_critical ? '<span class="tag">PRE-TCA</span>' : ''}${w.has_station_conflict ? '<span class="conflict-tag">CAKISMA</span>' : ''}</td>
             <td>+${w.tca_min}m</td>
             <td><span class="badge ${w.risk_level}">${w.risk_level}</span></td>
             <td>${w.collision_probability.toExponential(2)}</td>
           </tr>
         `;
       }).join("");
+
+      const cbody = document.getElementById("conjRows");
+      cbody.innerHTML = (data.conjunctions || []).map(c => `
+        <tr>
+          <td><strong>#${c.sat_i} ↔ #${c.sat_j}</strong></td>
+          <td>+${c.tca_min}m</td>
+          <td>${c.tca_utc}</td>
+          <td>${c.miss_distance_km.toFixed(2)} km</td>
+          <td><span class="badge ${c.risk_level}">${c.risk_level}</span></td>
+          <td>${c.collision_probability.toExponential(2)}</td>
+        </tr>
+      `).join("");
     }
 
     function downloadJson() {
@@ -357,7 +446,28 @@ HTML_UI = """<!DOCTYPE html>
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "orbitsync_cara_windows.json";
+      a.download = "orbitsync_cara_report.json";
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function downloadCsv() {
+      if (!lastPayload || !lastPayload.windows) return;
+      const headers = [
+        "priority_score", "station_name", "sat_idx", "closest_sat_idx",
+        "aos_min", "los_min", "aos_utc", "los_utc", "duration_min",
+        "peak_elevation_deg", "closest_approach_km", "tca_min",
+        "risk_level", "collision_probability", "is_pre_tca_critical", "has_station_conflict"
+      ];
+      const lines = [headers.join(",")];
+      for (const w of lastPayload.windows) {
+        lines.push(headers.map(h => JSON.stringify(w[h] ?? "")).join(","));
+      }
+      const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "orbitsync_cara_windows.csv";
       a.click();
       URL.revokeObjectURL(url);
     }
@@ -405,9 +515,11 @@ def get_windows(
                 detail=f"Unknown station '{station_name}'. Available stations: {valid_names}",
             )
 
-    summary, windows = run_conjunction_link_analysis(
+    start_dt = datetime.now(timezone.utc)
+    summary, windows, conjunctions = run_conjunction_link_analysis(
         sats=sats,
         stations=selected_stations,
+        start_dt=start_dt,
         steps=steps,
         margin_km=margin_km,
     )
@@ -416,18 +528,14 @@ def get_windows(
     if risk_level != "ALL":
         filtered = [w for w in filtered if w.risk_level == risk_level]
 
-    items = [
-        WindowItem(
-            **asdict(w),
-            is_pre_tca_critical=w.is_pre_tca_critical,
-        )
-        for w in filtered[:top_n]
-    ]
+    items = [WindowItem(**asdict(w), is_pre_tca_critical=w.is_pre_tca_critical) for w in filtered[:top_n]]
+    conj_items = [ConjunctionItem(**asdict(c)) for c in conjunctions[:top_n]]
 
     return WindowsResponse(
         summary=summary,
         filtered_windows=len(filtered),
         windows=items,
+        conjunctions=conj_items,
     )
 
 
@@ -449,9 +557,11 @@ def analyze_tle(payload: TleAnalysisRequest) -> WindowsResponse:
             )
         )
 
-    summary, windows = run_conjunction_link_analysis(
+    start_dt = datetime.now(timezone.utc)
+    summary, windows, conjunctions = run_conjunction_link_analysis(
         sats=sats,
         stations=stations,
+        start_dt=start_dt,
         steps=payload.steps,
         margin_km=payload.margin_km,
     )
@@ -460,16 +570,12 @@ def analyze_tle(payload: TleAnalysisRequest) -> WindowsResponse:
     if payload.risk_level != "ALL":
         filtered = [w for w in filtered if w.risk_level == payload.risk_level]
 
-    items = [
-        WindowItem(
-            **asdict(w),
-            is_pre_tca_critical=w.is_pre_tca_critical,
-        )
-        for w in filtered[: payload.top_n]
-    ]
+    items = [WindowItem(**asdict(w), is_pre_tca_critical=w.is_pre_tca_critical) for w in filtered[: payload.top_n]]
+    conj_items = [ConjunctionItem(**asdict(c)) for c in conjunctions[: payload.top_n]]
 
     return WindowsResponse(
         summary=summary,
         filtered_windows=len(filtered),
         windows=items,
+        conjunctions=conj_items,
     )

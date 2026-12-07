@@ -1,17 +1,19 @@
 ﻿# OrbitSync-CARA
 
-Modular satellite propagation, apsis conjunction filtering, multi-station link window calculation, and risk-aware pass prioritization built with Python, NumPy, and `sgp4`.
+**OrbitSync-CARA**, düşük ve orta dünya yörüngesindeki uydular için **SGP4** yörünge yayılımı, **apsis tabanlı yakınlaşma elemesi**, **2D çarpışma olasılığı ($P_c$) ve risk sınıflandırması**, **çoklu yer istasyonu geçiş penceresi önceliklendirmesi** ve **FastAPI / Web Konsol** arayüzü sunan modüler bir uzay operasyonları prototipidir.
 
-## Structure
+## Temel Yetenekler
 
-- `src/catalog.py`: Two-line element (TLE) parsing and demo/synthetic catalog generation.
-- `src/engine.py`: Apsis band filtering, vectorized SGP4 propagation, closest-approach (TCA) evaluation, and multi-station link window prioritization.
-- `src/exporter.py`: JSON report export (`outputs/report.json`).
-- `src/cli_demo.py`: End-to-end CLI demo runner.
-- `tests/test_engine.py`: Automated `pytest` checks.
+* **Apsis Filtresi (`filter_apsis_pairs`):** Yerberi ($r_p$) ve yeröte ($r_a$) örtüşmesine göre aday uydu çiftlerini hızla daraltır.
+* **Vektörize SGP4 Yayılımı (`propagate_sats`):** `sgp4.api.SatrecArray` ve `NumPy` ile çoklu zaman adımlarında ECI konum dizileri üretir.
+* **Yakınlaşma & CARA Analizi (`compute_closest_approaches`, `estimate_collision_probability`, `classify_risk_level`):** Minimum yaklaşma mesafesi, TCA adımı, hedef uydu eşleşmesi, yaklaşık 2D $P_c$ ve `CRITICAL / HIGH / MEDIUM / LOW` risk seviyeleri hesaplar.
+* **Çoklu Yer İstasyonu Önceliklendirmesi (`compute_prioritized_windows`):** Yükseliş açısı, geçiş süresi, yakınlaşma riski, `PRE-TCA` kritikliği ve istasyon çakışma (`has_station_conflict`) durumuna göre geçiş pencerelerini skorlar.
+* **REST API & Web Konsol (`src/api.py`):** `/`, `/health`, `/stations`, `/windows` ve `/analyze-tle` uçları ile JSON / CSV dışa aktarım destekler.
 
-## Quick Start
+## Kurulum ve Çalıştırma
 
 ```bash
+pip install numpy sgp4 fastapi uvicorn pytest httpx
 python -m pytest -q
 python -m src.cli_demo
+uvicorn src.api:app --reload
