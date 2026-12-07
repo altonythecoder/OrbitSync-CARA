@@ -1,0 +1,210 @@
+﻿from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import datetime
+import numpy as np
+from sgp4.api import Satrec, SatrecArray, jday
+
+MU_EARTH_KM3_S2 = 398600.4418
+R_EARTH_KM = 6378.137
+
+
+@dataclass
+class GroundStation:
+    name: str
+    lat_deg: float
+    lon_deg: float
+    min_elevation_deg: float = 10.0
+
+
+@dataclass
+class LinkWindow:
+    sat_idx: int
+    station_name: str
+    aos_min: int
+    los_min: int
+    duration_min: int
+    peak_elevation_deg: float
+    closest_approach_km: float
+    tca_min: int
+    priority_score: float
+
+    @property
+    def is_pre_tca_critical(self) -> bool:
+        return self.closest_approach_km < 500.0 and self.tca_min >= 0 and self.los_min < self.tca_min
+
+
+def compute_apogee_perigee_km(satrec: Satrec) -> tuple[float, float]:
+    n_rad_s = satrec.no_kozai / 60.0
+    a_km = (MU_EARTH_KM3_S2 / (n_rad_s**2)) ** (1.0 / 3.0)
+    rp_km = a_km * (1.0 - satrec.ecco)
+    ra_km = a_km * (1.0 + satrec.ecco)
+    return float(rp_km), float(ra_km)
+
+
+def filter_apsis_pairs(
+    sats: list[Satrec],
+    margin_km: float = 25.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    n_sat = len(sats)
+    if n_sat < 2:
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32)
+
+    rp = np.empty(n_sat, dtype=np.float64)
+    ra = np.empty(n_sat, dtype=np.float64)
+    for idx, sat in enumerate(sats):
+        rp[idx], ra[idx] = compute_apogee_perigee_km(sat)
+
+    idx_i, idx_j = np.triu_indices(n_sat, k=1)
+    overlap = (ra[idx_i] + margin_km >= rp[idx_j]) & (ra[idx_j] + margin_km >= rp[idx_i])
+    return idx_i[overlap].astype(np.int32), idx_j[overlap].astype(np.int32)
+
+
+def propagate_sats(
+    sats: list[Satrec],
+    start_dt: datetime,
+    steps: int = 1440,
+    step_seconds: float = 60.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    jd0, fr0 = jday(
+        start_dt.year,
+        start_dt.month,
+        start_dt.day,
+        start_dt.hour,
+        start_dt.minute,
+        start_dt.second + start_dt.microsecond / 1e6,
+    )
+    jd_arr = np.full(steps, jd0, dtype=np.float64)
+    fr_arr = fr0 + (np.arange(steps, dtype=np.float64) * step_seconds) / 86400.0
+
+    sat_array = SatrecArray(sats)
+    _err, r, _v = sat_array.sgp4(jd_arr, fr_arr)
+    r_arr = np.asarray(r, dtype=np.float64)
+    return r_arr, jd_arr + fr_arr
+
+
+def compute_closest_approaches(
+    r_arr: np.ndarray,
+    cand_i: np.ndarray,
+    cand_j: np.ndarray,
+    n_sat: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    if len(cand_i) == 0:
+        return (
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.int64),
+            np.full(n_sat, 999999.0, dtype=np.float64),
+            np.full(n_sat, -1, dtype=np.int64),
+        )
+
+    dists = np.linalg.norm(r_arr[cand_i] - r_arr[cand_j], axis=2)
+    min_dists = np.min(dists, axis=1)
+    min_steps = np.argmin(dists, axis=1)
+
+    best_min_dist = np.full(n_sat, 999999.0, dtype=np.float64)
+    best_tca_step = np.full(n_sat, -1, dtype=np.int64)
+
+    for idx in range(len(cand_i)):
+        i = int(cand_i[idx])
+        j = int(cand_j[idx])
+        d = float(min_dists[idx])
+        st = int(min_steps[idx])
+        if d < best_min_dist[i]:
+            best_min_dist[i], best_tca_step[i] = d, st
+        if d < best_min_dist[j]:
+            best_min_dist[j], best_tca_step[j] = d, st
+
+    return min_dists, min_steps, best_min_dist, best_tca_step
+
+
+def compute_station_windows(
+    r_arr: np.ndarray,
+    jd_mid: np.ndarray,
+    station: GroundStation,
+    best_min_dist: np.ndarray,
+    best_tca_step: np.ndarray,
+) -> list[LinkWindow]:
+    n_sat, steps, _ = r_arr.shape
+    lat_rad = math.radians(station.lat_deg)
+    lon_rad = math.radians(station.lon_deg)
+
+    up_ecef = np.array(
+        [
+            math.cos(lat_rad) * math.cos(lon_rad),
+            math.cos(lat_rad) * math.sin(lon_rad),
+            math.sin(lat_rad),
+        ],
+        dtype=np.float64,
+    )
+
+    gmst_rad = np.radians((280.46061837 + 360.98564736629 * (jd_mid - 2451545.0)) % 360.0)
+    cos_g = np.cos(gmst_rad)
+    sin_g = np.sin(gmst_rad)
+
+    up_eci = np.column_stack(
+        [
+            cos_g * up_ecef[0] - sin_g * up_ecef[1],
+            sin_g * up_ecef[0] + cos_g * up_ecef[1],
+            np.full(steps, up_ecef[2], dtype=np.float64),
+        ]
+    )
+    r_gs_eci = R_EARTH_KM * up_eci
+
+    windows: list[LinkWindow] = []
+    for sat_idx in range(n_sat):
+        rho = r_arr[sat_idx] - r_gs_eci
+        rho_norm = np.linalg.norm(rho, axis=1)
+        el_deg = np.degrees(np.arcsin(np.clip(np.sum(rho * up_eci, axis=1) / rho_norm, -1.0, 1.0)))
+
+        vis = el_deg >= station.min_elevation_deg
+        if not np.any(vis):
+            continue
+
+        padded = np.concatenate(([False], vis, [False]))
+        diffs = np.diff(padded.astype(int))
+        starts = np.where(diffs == 1)[0]
+        ends = np.where(diffs == -1)[0] - 1
+
+        closest_km = float(best_min_dist[sat_idx])
+        tca_step = int(best_tca_step[sat_idx])
+        risk_bonus = max(0.0, (500.0 - closest_km) / 5.0)
+
+        for s_step, e_step in zip(starts, ends):
+            s_i = int(s_step)
+            e_i = int(e_step)
+            peak_el = float(np.max(el_deg[s_i : e_i + 1]))
+            duration_min = e_i - s_i + 1
+            pre_tca_bonus = 25.0 if (risk_bonus > 0.0 and tca_step >= 0 and e_i < tca_step) else 0.0
+            score = peak_el + (duration_min * 0.5) + risk_bonus + pre_tca_bonus
+
+            windows.append(
+                LinkWindow(
+                    sat_idx=sat_idx,
+                    station_name=station.name,
+                    aos_min=s_i,
+                    los_min=e_i,
+                    duration_min=duration_min,
+                    peak_elevation_deg=peak_el,
+                    closest_approach_km=closest_km,
+                    tca_min=tca_step,
+                    priority_score=score,
+                )
+            )
+
+    return windows
+
+
+def compute_prioritized_windows(
+    r_arr: np.ndarray,
+    jd_mid: np.ndarray,
+    stations: GroundStation | list[GroundStation],
+    best_min_dist: np.ndarray,
+    best_tca_step: np.ndarray,
+) -> list[LinkWindow]:
+    station_list = [stations] if isinstance(stations, GroundStation) else list(stations)
+    all_windows: list[LinkWindow] = []
+    for st in station_list:
+        all_windows.extend(compute_station_windows(r_arr, jd_mid, st, best_min_dist, best_tca_step))
+    all_windows.sort(key=lambda w: w.priority_score, reverse=True)
+    return all_windows
