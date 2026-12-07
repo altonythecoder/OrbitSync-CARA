@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import numpy as np
@@ -39,6 +40,7 @@ class LinkWindow:
     priority_score: float
     collision_probability: float = 0.0
     risk_level: str = "LOW"
+    closest_sat_idx: int = -1
 
     @property
     def is_pre_tca_critical(self) -> bool:
@@ -112,17 +114,6 @@ def propagate_sats(
         raise ValueError("steps must be at least 1")
     if step_seconds <= 0.0:
         raise ValueError("step_seconds must be positive")
-    if not sats:
-        jd0, fr0 = jday(
-            start_dt.year,
-            start_dt.month,
-            start_dt.day,
-            start_dt.hour,
-            start_dt.minute,
-            start_dt.second + start_dt.microsecond / 1e6,
-        )
-        fr_arr = fr0 + (np.arange(steps, dtype=np.float64) * step_seconds) / 86400.0
-        return np.empty((0, steps, 3), dtype=np.float64), np.full(steps, jd0, dtype=np.float64) + fr_arr
 
     jd0, fr0 = jday(
         start_dt.year,
@@ -135,6 +126,9 @@ def propagate_sats(
     jd_arr = np.full(steps, jd0, dtype=np.float64)
     fr_arr = fr0 + (np.arange(steps, dtype=np.float64) * step_seconds) / 86400.0
 
+    if not sats:
+        return np.empty((0, steps, 3), dtype=np.float64), jd_arr + fr_arr
+
     sat_array = SatrecArray(sats)
     _err, r, _v = sat_array.sgp4(jd_arr, fr_arr)
     r_arr = np.asarray(r, dtype=np.float64)
@@ -146,12 +140,13 @@ def compute_closest_approaches(
     cand_i: np.ndarray,
     cand_j: np.ndarray,
     n_sat: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     if len(cand_i) == 0 or n_sat == 0:
         return (
             np.empty(0, dtype=np.float64),
             np.empty(0, dtype=np.int64),
             np.full(n_sat, 999999.0, dtype=np.float64),
+            np.full(n_sat, -1, dtype=np.int64),
             np.full(n_sat, -1, dtype=np.int64),
         )
 
@@ -161,6 +156,7 @@ def compute_closest_approaches(
 
     best_min_dist = np.full(n_sat, 999999.0, dtype=np.float64)
     best_tca_step = np.full(n_sat, -1, dtype=np.int64)
+    best_partner = np.full(n_sat, -1, dtype=np.int64)
 
     for idx in range(len(cand_i)):
         i = int(cand_i[idx])
@@ -168,11 +164,11 @@ def compute_closest_approaches(
         d = float(min_dists[idx])
         st = int(min_steps[idx])
         if d < best_min_dist[i]:
-            best_min_dist[i], best_tca_step[i] = d, st
+            best_min_dist[i], best_tca_step[i], best_partner[i] = d, st, j
         if d < best_min_dist[j]:
-            best_min_dist[j], best_tca_step[j] = d, st
+            best_min_dist[j], best_tca_step[j], best_partner[j] = d, st, i
 
-    return min_dists, min_steps, best_min_dist, best_tca_step
+    return min_dists, min_steps, best_min_dist, best_tca_step, best_partner
 
 
 def compute_station_windows(
@@ -181,6 +177,7 @@ def compute_station_windows(
     station: GroundStation,
     best_min_dist: np.ndarray,
     best_tca_step: np.ndarray,
+    best_partner: np.ndarray | None = None,
 ) -> list[LinkWindow]:
     n_sat, steps, _ = r_arr.shape
     if n_sat == 0 or steps == 0:
@@ -228,6 +225,7 @@ def compute_station_windows(
 
         closest_km = float(best_min_dist[sat_idx])
         tca_step = int(best_tca_step[sat_idx])
+        partner_idx = int(best_partner[sat_idx]) if best_partner is not None else -1
         pc = estimate_collision_probability(closest_km)
         risk = classify_risk_level(pc, closest_km)
         risk_bonus = max(0.0, (500.0 - closest_km) / 5.0)
@@ -253,6 +251,7 @@ def compute_station_windows(
                     priority_score=score,
                     collision_probability=pc,
                     risk_level=risk,
+                    closest_sat_idx=partner_idx,
                 )
             )
 
@@ -265,11 +264,14 @@ def compute_prioritized_windows(
     stations: GroundStation | list[GroundStation],
     best_min_dist: np.ndarray,
     best_tca_step: np.ndarray,
+    best_partner: np.ndarray | None = None,
 ) -> list[LinkWindow]:
     station_list = [stations] if isinstance(stations, GroundStation) else list(stations)
     all_windows: list[LinkWindow] = []
     for st in station_list:
-        all_windows.extend(compute_station_windows(r_arr, jd_mid, st, best_min_dist, best_tca_step))
+        all_windows.extend(
+            compute_station_windows(r_arr, jd_mid, st, best_min_dist, best_tca_step, best_partner)
+        )
     all_windows.sort(key=lambda w: w.priority_score, reverse=True)
     return all_windows
 
@@ -282,8 +284,6 @@ def run_conjunction_link_analysis(
     step_seconds: float = 60.0,
     margin_km: float = 25.0,
 ) -> tuple[dict[str, object], list[LinkWindow]]:
-    import time
-
     epoch = start_dt or datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
     n_sat = len(sats)
     total_pairs = n_sat * (n_sat - 1) // 2
@@ -297,12 +297,14 @@ def run_conjunction_link_analysis(
     dt_prop = (time.perf_counter() - t1) * 1000.0
 
     t2 = time.perf_counter()
-    _min_d, _min_s, best_min_dist, best_tca_step = compute_closest_approaches(
+    _min_d, _min_s, best_min_dist, best_tca_step, best_partner = compute_closest_approaches(
         r_arr, cand_i, cand_j, n_sat
     )
     dt_close = (time.perf_counter() - t2) * 1000.0
 
-    windows = compute_prioritized_windows(r_arr, jd_mid, stations, best_min_dist, best_tca_step)
+    windows = compute_prioritized_windows(
+        r_arr, jd_mid, stations, best_min_dist, best_tca_step, best_partner
+    )
 
     risk_counts: dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
     for w in windows:
