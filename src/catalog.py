@@ -17,7 +17,6 @@ def _make_synthetic_sat(
 ) -> Satrec:
     a_km = 6378.137 + alt_km
     n_rad_s = math.sqrt(MU_EARTH_KM3_S2 / (a_km**3))
-    n_rev_day = n_rad_s * 86400.0 / (2.0 * math.pi)
     ndot_rev_day2 = 1e-6 * ((idx % 5) + 1)
 
     sat = Satrec()
@@ -36,7 +35,6 @@ def _make_synthetic_sat(
         n_rad_s,
         math.radians(raan_deg),
     )
-    _ = n_rev_day
     return sat
 
 
@@ -48,10 +46,10 @@ def load_demo_sats(synthetic_count: int = 300) -> list[Satrec]:
     for i in range(synthetic_count):
         alt = 480.0 + ((i * 37) % 320)
         inc = 42.0 + ((i * 13) % 55)
-        raan = (i * 29.0) % 360.0
-        argp = (i * 17.0) % 360.0
-        m0 = (i * 43.0) % 360.0
-        ecc = 0.0002 + ((i % 10) * 0.0003)
+        raan = (i * 47.0) % 360.0
+        argp = (i * 23.0) % 360.0
+        m0 = (i * 71.0) % 360.0
+        ecc = 0.0002 + ((i % 10) * 0.0002)
         sats.append(
             _make_synthetic_sat(
                 idx=2 + i,

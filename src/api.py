@@ -15,7 +15,7 @@ RiskFilter = Literal["ALL", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
 
 app = FastAPI(
     title="OrbitSync-CARA API",
-    version="1.0.0",
+    version="1.0.1",
     description="Orbital propagation, apsis conjunction screening, CARA risk scoring, TLE analysis, and multi-station pass prioritization.",
 )
 
@@ -142,7 +142,7 @@ HTML_UI = """<!DOCTYPE html>
       border: 1px solid var(--border); cursor: pointer; padding: 9px 14px;
     }
     button:hover { filter: brightness(1.08); }
-    .status-msg { font-size: 0.84rem; color: var(--err); margin-top: 8px; min-height: 18px; }
+    .status-msg { font-size: 0.88rem; color: var(--err); margin-bottom: 12px; min-height: 20px; white-space: pre-wrap; }
     .cards {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
       gap: 12px; margin-bottom: 14px;
@@ -229,7 +229,7 @@ HTML_UI = """<!DOCTYPE html>
         <label for="topn">Gösterim</label>
         <input id="topn" type="number" value="25" min="1" max="200" style="width: 85px;" />
       </div>
-      <button class="primary" onclick="runAnalysis()">Analizi Çalıştır</button>
+      <button class="primary" id="runBtn" onclick="runAnalysis()">Analizi Çalıştır</button>
       <button class="secondary" onclick="downloadJson()">JSON İndir</button>
       <button class="secondary" onclick="downloadCsv()">CSV İndir</button>
     </div>
@@ -250,11 +250,11 @@ HTML_UI = """<!DOCTYPE html>
             <input id="gsLon" type="number" step="0.01" placeholder="Boylam (deg)" style="width: 120px;" />
             <input id="gsEl" type="number" step="0.5" value="10.0" placeholder="Min El" style="width: 90px;" />
           </div>
-          <div class="status-msg" id="statusMsg"></div>
         </div>
       </div>
     </div>
 
+    <div class="status-msg" id="statusMsg"></div>
     <div class="cards" id="cards"></div>
     <div class="risk-strip" id="riskStrip"></div>
 
@@ -302,10 +302,8 @@ HTML_UI = """<!DOCTYPE html>
 
   <script>
     let lastPayload = null;
-    let activeTab = "windows";
 
     function switchTab(tab) {
-      activeTab = tab;
       document.getElementById("tabWindows").classList.toggle("active", tab === "windows");
       document.getElementById("tabConj").classList.toggle("active", tab === "conjunctions");
       document.getElementById("windowsView").style.display = tab === "windows" ? "block" : "none";
@@ -337,53 +335,53 @@ HTML_UI = """<!DOCTYPE html>
     async function runAnalysis() {
       const source = document.getElementById("source").value;
       const risk = document.getElementById("risk").value;
-      const steps = parseInt(document.getElementById("steps").value, 10);
-      const topn = parseInt(document.getElementById("topn").value, 10);
+      const steps = parseInt(document.getElementById("steps").value, 10) || 720;
+      const topn = parseInt(document.getElementById("topn").value, 10) || 25;
       const statusEl = document.getElementById("statusMsg");
-      statusEl.textContent = "";
+      statusEl.textContent = "Analiz çalışıyor...";
 
-      let res;
-      if (source === "tle") {
-        const tleText = document.getElementById("tleText").value;
-        let extraStation = null;
-        try {
-          extraStation = buildExtraStation();
-        } catch (e) {
-          statusEl.textContent = "Geçersiz ek yer istasyonu koordinatı.";
-          return;
+      try {
+        let res;
+        if (source === "tle") {
+          const tleText = document.getElementById("tleText").value;
+          const extraStation = buildExtraStation();
+          res = await fetch("/analyze-tle", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              tle_text: tleText,
+              steps: steps,
+              top_n: topn,
+              risk_level: risk,
+              extra_station: extraStation
+            })
+          });
+        } else {
+          const station = document.getElementById("station").value;
+          const count = parseInt(document.getElementById("count").value, 10) || 150;
+          const params = new URLSearchParams({
+            synthetic_count: String(count),
+            steps: String(steps),
+            top_n: String(topn),
+            risk_level: risk
+          });
+          if (station) params.set("station_name", station);
+          res = await fetch("/windows?" + params.toString());
         }
-        res = await fetch("/analyze-tle", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            tle_text: tleText,
-            steps: steps,
-            top_n: topn,
-            risk_level: risk,
-            extra_station: extraStation
-          })
-        });
+
         if (!res.ok) {
           const errBody = await res.json().catch(() => ({}));
-          statusEl.textContent = errBody.detail || "TLE analizi başarısız.";
+          statusEl.textContent = errBody.detail ? JSON.stringify(errBody.detail) : ("HTTP hata kodu: " + res.status);
           return;
         }
-      } else {
-        const station = document.getElementById("station").value;
-        const count = parseInt(document.getElementById("count").value, 10);
-        const params = new URLSearchParams({
-          synthetic_count: count,
-          steps: steps,
-          top_n: topn,
-          risk_level: risk
-        });
-        if (station) params.set("station_name", station);
-        res = await fetch("/windows?" + params.toString());
-      }
 
-      const data = await res.json();
-      lastPayload = data;
-      renderPayload(data);
+        const data = await res.json();
+        lastPayload = data;
+        renderPayload(data);
+        statusEl.textContent = "";
+      } catch (err) {
+        statusEl.textContent = "İstemci hatası: " + (err && err.stack ? err.stack : String(err));
+      }
     }
 
     function renderPayload(data) {
@@ -413,16 +411,16 @@ HTML_UI = """<!DOCTYPE html>
         const partnerText = w.closest_sat_idx >= 0 ? `<span class="muted-num">↔ #${w.closest_sat_idx}</span>` : "";
         return `
           <tr>
-            <td><strong>${w.priority_score.toFixed(2)}</strong></td>
+            <td><strong>${Number(w.priority_score).toFixed(2)}</strong></td>
             <td>${w.station_name}</td>
             <td>#${w.sat_idx}</td>
             <td>+${w.aos_min}m → +${w.los_min}m <span class="muted-num">(${w.aos_utc})</span></td>
             <td>${w.duration_min} dk</td>
-            <td>${w.peak_elevation_deg.toFixed(1)}°</td>
-            <td>${w.closest_approach_km.toFixed(1)} km${partnerText}${w.is_pre_tca_critical ? '<span class="tag">PRE-TCA</span>' : ''}${w.has_station_conflict ? '<span class="conflict-tag">CAKISMA</span>' : ''}</td>
+            <td>${Number(w.peak_elevation_deg).toFixed(1)}°</td>
+            <td>${Number(w.closest_approach_km).toFixed(1)} km${partnerText}${w.is_pre_tca_critical ? '<span class="tag">PRE-TCA</span>' : ''}${w.has_station_conflict ? '<span class="conflict-tag">CAKISMA</span>' : ''}</td>
             <td>+${w.tca_min}m</td>
             <td><span class="badge ${w.risk_level}">${w.risk_level}</span></td>
-            <td>${w.collision_probability.toExponential(2)}</td>
+            <td>${Number(w.collision_probability).toExponential(2)}</td>
           </tr>
         `;
       }).join("");
@@ -433,9 +431,9 @@ HTML_UI = """<!DOCTYPE html>
           <td><strong>#${c.sat_i} ↔ #${c.sat_j}</strong></td>
           <td>+${c.tca_min}m</td>
           <td>${c.tca_utc}</td>
-          <td>${c.miss_distance_km.toFixed(2)} km</td>
+          <td>${Number(c.miss_distance_km).toFixed(2)} km</td>
           <td><span class="badge ${c.risk_level}">${c.risk_level}</span></td>
-          <td>${c.collision_probability.toExponential(2)}</td>
+          <td>${Number(c.collision_probability).toExponential(2)}</td>
         </tr>
       `).join("");
     }
@@ -463,7 +461,7 @@ HTML_UI = """<!DOCTYPE html>
       for (const w of lastPayload.windows) {
         lines.push(headers.map(h => JSON.stringify(w[h] ?? "")).join(","));
       }
-      const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+      const blob = new Blob([lines.join(String.fromCharCode(10))], { type: "text/csv;charset=utf-8;" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -472,7 +470,9 @@ HTML_UI = """<!DOCTYPE html>
       URL.revokeObjectURL(url);
     }
 
-    runAnalysis();
+    window.addEventListener("DOMContentLoaded", () => {
+      runAnalysis();
+    });
   </script>
 </body>
 </html>
@@ -579,3 +579,5 @@ def analyze_tle(payload: TleAnalysisRequest) -> WindowsResponse:
         windows=items,
         conjunctions=conj_items,
     )
+
+

@@ -286,9 +286,14 @@ def compute_station_windows(
     for sat_idx in range(n_sat):
         rho = r_arr[sat_idx] - r_gs_eci
         rho_norm = np.linalg.norm(rho, axis=1)
-        el_deg = np.degrees(np.arcsin(np.clip(np.sum(rho * up_eci, axis=1) / rho_norm, -1.0, 1.0)))
+        safe_norm = np.where(rho_norm > 1e-9, rho_norm, 1e-9)
+        sin_el = np.clip(np.sum(rho * up_eci, axis=1) / safe_norm, -1.0, 1.0)
+        el_deg = np.degrees(np.arcsin(sin_el))
 
-        vis = el_deg >= station.min_elevation_deg
+        # Dünya ufkunun arkasında kalan adımlar görünür olamaz (slant range < horizon distance)
+        r_sat_norm = np.linalg.norm(r_arr[sat_idx], axis=1)
+        horizon_km = np.sqrt(np.maximum(0.0, r_sat_norm**2 - R_EARTH_KM**2))
+        vis = (el_deg >= station.min_elevation_deg) & (rho_norm <= horizon_km)
         if not np.any(vis):
             continue
 
